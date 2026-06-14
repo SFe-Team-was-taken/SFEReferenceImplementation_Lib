@@ -34,7 +34,10 @@ const DEFAULT_SF2_WRITE_OPTIONS: WorkerSoundFont2WriteOptions = {
     writeExtendedLimits: true,
     compressionAction: "keep",
     compressionQuality: 1,
-    software: "SpessaSynth"
+    decompress: false,
+    bankVersion: "sfe-4.0",
+    software: "SpessaSynth",
+    use64Bit: false
 };
 
 const DEFAULT_RMIDI_WRITE_OPTIONS: WorkerRMIDIWriteOptions = {
