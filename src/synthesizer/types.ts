@@ -1,15 +1,17 @@
-import type {
-    BasicMIDI,
-    CustomController,
-    DLSWriteOptions,
-    KeyModifier,
-    MasterParameterType,
-    MIDIController,
-    RMIDIWriteOptions,
-    SoundFont2WriteOptions,
-    SynthesizerSnapshot,
-    SynthMethodOptions,
-    SynthProcessorEvent
+import {
+    type BasicMIDI,
+    type ChannelMIDIParameter,
+    type ChannelSystemParameter,
+    type DLSWriteOptions,
+    type GlobalMIDIParameter,
+    type GlobalSystemParameter,
+    type KeyModifier,
+    type MIDIController,
+    type RMIDIWriteOptions,
+    type SoundFont2WriteOptions,
+    type SynthesizerSnapshot,
+    type SynthMethodOptions,
+    type SynthProcessorEventData
 } from "spessasynth_core";
 import type {
     SequencerMessage,
@@ -22,7 +24,7 @@ export interface PassedProcessorParameters {
     /**
      * If the synthesizer should send events.
      */
-    enableEventSystem: boolean;
+    eventsEnabled: boolean;
     /**
      * If the synth should use one output with 32 channels (2 audio channels for each midi channel).
      */
@@ -54,7 +56,7 @@ export interface OfflineRenderWorkletData {
     /**
      * The options to pass to the sequencer.
      */
-    sequencerOptions: Partial<SequencerOptions>;
+    sequencerOptions?: Partial<SequencerOptions>;
 }
 
 export interface WorkletSBKManagerData {
@@ -90,11 +92,18 @@ export type BasicSynthesizerMessage = {
     };
 }[keyof BasicSynthesizerMessageData];
 
+type CompressionActionType = "keep" | "compress" | "decompress";
+
 export interface WorkerBankWriteOptions {
     /**
      * Trim the sound bank to only include samples used in the current MIDI file.
      */
     trim: boolean;
+
+    /**
+     * Which sequencer to grab the MIDI from if trimming. Defaults to the first one (0).
+     */
+    sequencerID: number;
 
     /**
      * The sound bank ID in the sound bank manager to write.
@@ -112,9 +121,17 @@ export type WorkerDLSWriteOptions = Omit<DLSWriteOptions, "progressFunction"> &
 
 export type WorkerSoundFont2WriteOptions = Omit<
     SoundFont2WriteOptions,
-    "compressionFunction" | "progressFunction"
+    "progressFunction"
 > &
     WorkerBankWriteOptions & {
+        /**
+         * If the samples should be changed. The values are:
+         * - `keep` - keep samples as-is.
+         * - `compress` - compress the samples with your compression function provided to the `WorkerSynthesizer` and change SF2 to SF3.
+         * - `decompress` - decompress the compressed samples and change SF3 to SF2.
+         */
+        compressionAction: CompressionActionType;
+
         /**
          * The compression quality to call your provided compressionFunction with, if compressing.
          */
@@ -127,8 +144,12 @@ export type WorkerSampleEncodingFunction = (
     quality: number
 ) => Promise<Uint8Array>;
 
-export type WorkerRMIDIWriteOptions = Omit<RMIDIWriteOptions, "soundBank"> &
-    (
+export type WorkerRMIDIWriteOptions = Omit<RMIDIWriteOptions, "soundBank"> & {
+    /**
+     * If a snapshot of the current `SpessaSynthProcessor` should be applied to the MIDI file.
+     */
+    applySnapshot: boolean;
+} & (
         | ({
               format: "sf2";
           } & WorkerSoundFont2WriteOptions)
@@ -158,54 +179,52 @@ interface BasicSynthesizerMessageData {
     midiMessage: {
         messageData: Uint8Array;
         channelOffset: number;
-        force: boolean;
         options: SynthMethodOptions;
     };
-    // Note: if channel is -1 then reset all channels
     ccReset: null;
-    // Note: if channel is -1 then stop all channels note 2: if rate is -1, it means locking
-    setChannelVibrato: {
-        rate: number;
-        depth: number;
-        delay: number;
-    };
     // Force: (0 false, 1 true) note: if channel is -1 then stop all channels
     stopAll: number;
-    // Amount
-    killNotes: number;
     // Is muted?
-    muteChannel: boolean;
     addNewChannel: null;
-    customCcChange: {
-        ccNumber: CustomController;
-        ccValue: number;
-    };
-    // Semitones
-    transposeChannel: {
-        semitones: number;
-        force: boolean;
-    };
     // Is drums?
     setDrums: boolean;
-    // Note: if cc num is -1, then preset is locked
     lockController: {
-        controllerNumber: MIDIController | -1;
+        controller: MIDIController;
         isLocked: boolean;
     };
     sequencerSpecific: SequencerMessage;
     requestSynthesizerSnapshot: null;
+    requestNewSequencer: null;
     setLogLevel: {
         enableInfo: boolean;
         enableWarning: boolean;
         enableGroup: boolean;
     };
 
-    setMasterParameter: {
-        [K in keyof MasterParameterType]: {
-            type: K;
-            data: MasterParameterType[K];
+    lockChannelMIDIParameter: {
+        [K in keyof ChannelMIDIParameter]: {
+            parameter: K;
+            isLocked: boolean;
         };
-    }[keyof MasterParameterType];
+    }[keyof ChannelMIDIParameter];
+    setChannelSystemParameter: {
+        [K in keyof ChannelSystemParameter]: {
+            parameter: K;
+            value: ChannelSystemParameter[K];
+        };
+    }[keyof ChannelSystemParameter];
+    lockGlobalMIDIParameter: {
+        [K in keyof GlobalMIDIParameter]: {
+            parameter: K;
+            isLocked: boolean;
+        };
+    }[keyof GlobalMIDIParameter];
+    setGlobalSystemParameter: {
+        [K in keyof GlobalSystemParameter]: {
+            parameter: K;
+            value: GlobalSystemParameter[K];
+        };
+    }[keyof GlobalSystemParameter];
     soundBankManager: {
         [K in keyof WorkletSBKManagerData]: {
             type: K;
@@ -221,8 +240,21 @@ interface BasicSynthesizerMessageData {
     destroyWorklet: null;
 }
 
+export interface SynthesizerEventData extends SynthProcessorEventData {
+    /**
+     * This event gets called when an error occurs while parsing the sound bank.
+     */
+    soundBankError: Error;
+}
+export type SynthesizerEvent = {
+    [K in keyof SynthesizerEventData]: {
+        type: K;
+        data: SynthesizerEventData[K];
+    };
+}[keyof SynthesizerEventData];
+
 interface BasicSynthesizerReturnMessageData {
-    eventCall: SynthProcessorEvent;
+    eventCall: SynthesizerEvent;
     sequencerReturn: SequencerReturnMessage;
     isFullyInitialized: {
         [K in keyof SynthesizerReturn]: {
@@ -232,6 +264,7 @@ interface BasicSynthesizerReturnMessageData {
     }[keyof SynthesizerReturn];
     // An error message related to the sound bank. It contains a string description of the error.
     soundBankError: Error;
+    voiceCountChange: number[];
     renderingProgress: {
         [K in keyof SynthesizerProgress]: {
             type: K;
@@ -250,11 +283,10 @@ export type BasicSynthesizerReturnMessage = {
 
 export interface SynthesizerProgress {
     renderAudio: number;
-    workerSynthWriteFile: {
-        sampleName: string;
-        sampleIndex: number;
-        sampleCount: number;
-    };
+    /**
+     * Progress amount (0-1)
+     */
+    workerSynthWriteFile: number;
 }
 
 export interface SynthesizerReturn {
@@ -263,8 +295,7 @@ export interface SynthesizerReturn {
     startOfflineRender: null;
     synthesizerSnapshot: SynthesizerSnapshot;
     renderAudio: {
-        reverb: [Float32Array, Float32Array];
-        chorus: [Float32Array, Float32Array];
+        effects: [Float32Array, Float32Array];
         dry: [Float32Array, Float32Array][];
     };
     workerSynthWriteFile: {

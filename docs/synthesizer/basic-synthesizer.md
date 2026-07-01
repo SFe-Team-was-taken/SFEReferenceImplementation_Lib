@@ -18,25 +18,7 @@ Below is the `SynthConfig` configuration object that can be passed to both synth
 Indicates if the [one output mode](#one-output-mode) should be enabled.
 A boolean.
 
-### initializeChorusProcessor
-
-If the chorus processor should be initialized during creation.
-Note that setting this to false will not initialize a chorus processor.
-If you want to enable it at some point, set this to true and set the chorus gain to 0.
-                                          
-A boolean.
-
-
-### initializeReverbProcessor
-
-If the reverb processor should be initialized during creation.
-Note that setting this to false will not allow it to be used later.
-If you want to enable it at some point, set this to true and set the reverb gain to 0.
-
-A boolean.
-
-
-### enableEventSystem
+### eventsEnabled
 
 If the event system should be enabled. This can only be set once.
 
@@ -69,7 +51,7 @@ An example function that creates the standard worklet node looks like this:
 
     The synthesizer internally sends commands to the `SynthesizerCore` where all the processing happens. (This can be a worklet or a worker depending on your synthesizer of choice.)
     Keep that in mind as not all methods will immediately report values!
-    (E.g. `noteOn` won't instantly increase the voice count in `channelProperties`)
+    (E.g. `noteOn` won't instantly increase the voice count in `midiChannels`)
 
 ## Properties
 
@@ -80,6 +62,7 @@ The synthesizer's [sound bank manager](sound-bank-manager.md).
 ### keyModifierManager
 
 The synthesizer's [key modifier manager](key-modifier-manager.md).
+
 ### eventHandler
 
 The synthesizer's [event handler](synth-event-handler.md).
@@ -88,9 +71,11 @@ The synthesizer's [event handler](synth-event-handler.md).
 
 The synthesizer's `BaseAudioContext` instance.
 
-### channelProperties
+### midiChannels
 
-The current [channel properties](https://spessasus.github.io/spessasynth_core/spessa-synth-processor/event-types/#tchannelpropertychange) of all channels, an array.
+The synthesizer's (virtual) [MIDI channels](midi-channel.md).
+
+An array of [`LibMIDIChannel`](midi-channel.md)
 
 ### presetList
 
@@ -111,19 +96,11 @@ A promise that gets resolved when the synthesizer gets fully initialized.
 
     Remember to wait for this promise before playing anything or rendering audio!
 
-### reverbProcessor
-
-If the [reverb processor](reverb-processor.md) was enabled in the configuration, it will be here, otherwise undefined.
-
-### chorusProcessor
-
-If the [chorus processor](chorus-processor.md) was enabled in the configuration, it will be here, otherwise undefined.
-
-### channelsAmount
+### channelCount
 
 The current amount of MIDI channels the synthesizer has.
 
-### voicesAmount
+### voiceCount
 
 The current amount of voices (notes) being synthesized. A real-time value.
 
@@ -138,8 +115,9 @@ The connected `BaseAudioContext`'s time.
 Most real-time events (note on, off, etc.) can be scheduled as they take an object called `eventOptions`.
 
 Here are the currently defined properties:
+
 - `time` - number - the audio context time in seconds for when the event occurs.
-If the time provided is below the current time, the event gets executed immediately.
+  If the time provided is below the current time, the event gets executed immediately.
 
 ### connect, disconnect
 
@@ -150,7 +128,7 @@ Mirror the WebAudio API methods. Connect or disconnect synthesizer from the give
 Sets the SpessaSynth's log level in the processor.
 
 ```js
-synth.setLogLeveL(enableInfo, enableWarning, enableGroup);
+synth.setLogLevel(enableInfo, enableWarning, enableGroup);
 ```
 
 - enableInfo - Enable info (verbose)
@@ -161,51 +139,51 @@ synth.setLogLeveL(enableInfo, enableWarning, enableGroup);
 
 ```js
 // Enable all logs
-synth.setLogLevel(true, true, true)
+synth.setLogLevel(true, true, true);
 ```
 
-### getMasterParameter
+### lockMIDIParameter
 
-Gets a [master parameter](https://spessasus.github.io/spessasynth_core/spessa-synth-processor/master-parameter/).
+Locks or unlocks a given [Global MIDI Parameter.](https://spessasus.github.io/spessasynth_core/spessa-synth-processor/global-parameters#midi)
+This prevents any changes to it until it's unlocked.
 
-```js
-synth.getMasterParameter(type);
+```ts
+synth.lockMIDIParameter(parameter, isLocked);
 ```
 
-- type - the type to get.
+- parameter - the Global MIDI Parameter to lock, a string of the parameter type.
+- isLocked - if the parameter should be locked, boolean.
 
-The returned value depends on the type.
 **Example:**
 
 ```js
-// Get the current MIDI system
-console.log(synth.getMasterParameter("midiSystem"));
+// Lock the MIDI system to GS
+synth.lockMIDIParameter("system", "gs");
 ```
 
-### setMasterParameter
+### setSystemParameter
 
-Sets a [master parameter](https://spessasus.github.io/spessasynth_core/spessa-synth-processor/master-parameter/) to a given value.
+Sets a [Global System Parameter](https://spessasus.github.io/spessasynth_core/spessa-synth-processor/global-parameters#system) to a given value.
 
 ```js
-synth.setMasterParameter(type, value);
+synth.setSystemParameter(parameter, value);
 ```
 
-- type - the type to set.
+- parameter - the type to set.
 - value - the value to set it to.
 
 **Example:**
 
 ```js
 // Set the master gain to 200%
-synth.setMasterParameter("masterGain", 2);
+synth.setSystemParameter("gain", 2);
 ```
 
 ### getSnapshot
 
 Get a current [`SynthesizerSnapshot`](https://spessasus.github.io/spessasynth_core/spessa-synth-processor/synthesizer-snapshot/) of the `SpessaSynthProcessor` of the synthesizer.
 
-The returned value is a `LibSynthesizerSnapshot` - an extension of `SynthesizerSnapshot`
-with `chorusConfig` and `reverbConfig` of this synthesizer.
+The returned value is a `SynthesizerSnapshot` instance - the snapshot of the synthesizer in the audio/worker thread.
 
 !!! Info
 
@@ -213,80 +191,92 @@ with `chorusConfig` and `reverbConfig` of this synthesizer.
 
 ### addNewChannel
 
-Add a new MIDI channel. Invokes a `newChannel` event.
+Adds a new channel to the synthesizer.
 
-### setVibrato
+### connectChannel
 
-Sets custom vibrato for the channel.
+Connects a given channel output to the given audio node.
+Note that this output is only meant for visualization and may be silent when Insertion Effect for this channel is enabled.
 
 ```js
-synth.setVibrato(channel, value);
+synth.connectChannel(targetNode, channelNumber);
 ```
 
-- channel - the MIDI channel to use. It usually ranges from 0 to 15, but it depends on the channel count.
-- value - the vibrato value. Three properties:
-    - delay - in seconds.
-    - depth - in cents.
-    - rate - in Hertz.
+- targetNode - `AudioNode` - The node to connect to.
+- channelNumber - `number` - The channel number to connect to, will be rolled over if value is greater than 15.
+
+This method returns the target node so you can chain the `.connect` calls.
 
 **Example:**
 
 ```js
-synth.setVibrato(0, {
-    rate: 7.6,
-    depth: 19.7,
-    delay: 1.5,
-});
+// Create an analyzer for channel 1
+const analyzer = context.createAnalyser();
+synth.connectChannel(analyzer, 0);
+```
+
+### disconnectChannel
+
+Disconnects a given channel output from the given audio node.
+
+```js
+synth.disconnectChannel(targetNode, channelNumber);
+```
+
+- targetNode - `AudioNode` - The node to connect to.
+- channelNumber - `number` - The channel number to connect to, will be rolled over if value is greater than 15.
+
+**Example:**
+
+```js
+// Disconnect the analyzer from earlier
+synth.disconnectChannel(analyzer, 0);
 ```
 
 ### connectIndividualOutputs
 
-Connects individual channel outputs to given target nodes.
+Connects the individual audio outputs to the given audio nodes.
+Note that these outputs is only meant for visualization and may be silent when Insertion Effect for this channel is enabled.
 
 ```js
 synth.connectIndividualOutputs(audioNodes);
 ```
 
 - audioNodes - `AudioNode[]` - an array of exactly 16 `AudioNodes` to connect each channel to.
-The first node connects to the first channel and so on.
+  The first node connects to the first channel and so on.
 
 **Example:**
 
 ```js
-// create 16 analyzers and connect them
-const analyzers = Array(16).map(() => context.createAnalyser());
+// Create 16 analyzers and connect them
+const analyzers = Array.from({ length: 16 }, () => context.createAnalyser());
 synth.connectIndividualOutputs(analyzers);
 ```
 
 ### disconnectIndividualOutputs
 
-Disconnects individual channel outputs from given target nodes.
+Disconnects individual channel outputs from given audio nodes.
 
 ```js
 synth.disconnectIndividualOutputs(audioNodes);
 ```
 
-- audioNodes - `audioNode[]` - an array of exactly 16 `AudioNodes` to disconnect each channel from.
-The first node disconnects the first channel and so on.
+- audioNodes - `AudioNode[]` - an array of exactly 16 `AudioNodes` to disconnect each channel from.
+  The first node disconnects the first channel and so on.
 
 **Example:**
 
 ```js
-// disconnect the analyzers from earlier
+// Disconnect the analyzers from earlier
 synth.disconnectIndividualOutputs(analyzers);
 ```
-
-### disableGSNRParams
-
-Disables GS NRPN (Non-Registered Parameter Number) messages from being recognized.
-Currently, the custom vibrato and Time-Variant Filter.
 
 ### sendMessage
 
 Send a raw MIDI message to the synthesizer. Calls noteOn, noteOff, etc. internally.
 
 ```js
-synth.sendMessage(message, channelOffset = 0, eventOptions);
+synth.sendMessage(message, (channelOffset = 0), eventOptions);
 ```
 
 - message - an array of bytes (numbers from 0 to 255). The MIDI message to process.
@@ -297,7 +287,7 @@ synth.sendMessage(message, channelOffset = 0, eventOptions);
 
 ```js
 // send a MIDI note on message for channel 2 and a note 61 (C#) with velocity 120
-synth.sendMessage([0x92, 0x3D, 0x78]);
+synth.sendMessage([0x92, 0x3d, 0x78]);
 ```
 
 ### noteOn
@@ -311,7 +301,7 @@ synth.noteOn(channel, midiNote, velocity, eventOptions);
 - channel - the MIDI channel to use. It usually ranges from 0 to 15, but it depends on the channel count.
 - midiNote - the note to play. Ranges from 0 to 127.
 - velocity - controls how loud the note is.
-Note that velocity of 0 has
+  Note that velocity of 0 has
   the same effect as using `noteOff`.
   Ranges from 0 to 127, where 127 is the loudest and 1 is the quietest.
 - eventOptions - refer to [event options](#event-options). It can be undefined.
@@ -328,19 +318,18 @@ synth.noteOn(0, 64, 120);
 Stop the given note.
 
 ```js
-synth.noteOff(channel, midiNote, force = false, eventOptions);
+synth.noteOff(channel, midiNote, eventOptions);
 ```
 
-- channel - the MIDI channel to use. It Usually ranges from 0 to 15, but it depends on the channel count.
-- midiNote - the note to play. Ranges from 0 to 127.
-- force - instantly kills the note if true.
+- channel - the MIDI channel to use. It usually ranges from 0 to 15, but it depends on the channel count.
+- midiNote - the note to stop. Ranges from 0 to 127.
 - eventOptions - refer to [event options](#event-options). It can be undefined.
 
 **Example:**
 
 ```js
 // stop the note 78 (F) on channel 15
-synt.noteOff(15, 77);
+synth.noteOff(15, 77);
 ```
 
 ### stopAll
@@ -348,7 +337,7 @@ synt.noteOff(15, 77);
 Stop all notes. Equivalent of MIDI "panic."
 
 ```js
-synth.stopAll(force = false);
+synth.stopAll((force = false));
 ```
 
 - force - if the notes should immediately be stopped.
@@ -358,16 +347,15 @@ synth.stopAll(force = false);
 Set a given MIDI controller to a given value.
 
 ```js
-synth.controllerChange(channel, controllerNumber, controllerValue, force = false, eventOptions);
+synth.controllerChange(channel, controller, controllerValue, eventOptions);
 ```
 
 - channel - the MIDI channel to use. It usually ranges from 0 to 15, but it depends on the channel count.
-- controllerNumber - the MIDI CC number of the controller to change.
-Refer
-  to [this table](https://spessasus.github.io/spessasynth_core/extra/midi-implementation/#supported-system-exclusives#default-supported-controllers) for the list of controllers
+- controller - the MIDI CC number of the controller to change.
+  Refer
+  to [this table](https://spessasus.github.io/spessasynth_core/extra/midi-implementation#default-supported-controllers) for the list of controllers
   supported by default.
 - controllerValue - the value to set the given controller to. Ranges from 0 to 127.
-- force - forces the controller-change message, even if it's locked or `GM` system is set and the controller is Bank Select (disabled in `GM` mode).
 - eventOptions - refer to [event options](#event-options). It can be undefined.
 
 **Example:**
@@ -381,35 +369,9 @@ synth.controllerChange(2, 10, 127);
 
     Note that theoretically all controllers are supported as it depends on the sound bank's modulators.
 
-### resetControllers
+### reset
 
-Reset all controllers to their default values. (for every channel)
-
-### lockController
-
-Cause the given midi channel to ignore controller messages for the given controller number.
-
-```js
-synth.lockController(channel, controllerNumber, isLocked);
-```
-
-- channel - the channel to lock. It usually ranges from 0 to 15, but it depends on the channel count.
-- controllerNumber - the MIDI CC to lock. Ranges from 0 to 146. See the tip below to see why.
-- isLocked - boolean, if true then locked, if false then unlocked.
-
-**Example:**
-
-```js
-// disable portamento on channel 0
-synth.controllerChange(0, 65, 0); // portamento on/off set to off
-synth.lockController(0, 65, true); // lock portamento on/off
-```
-
-!!! Tip
-
-    To lock other modulator sources add 128 to the Source Enumerator [(Soundfont 2.04 Specification section 8.2.1)](https://www.synthfont.com/sfspec24.pdf#%5B%7B%22num%22%3A317%2C%22gen%22%3A0%7D%2C%7B%22name%22%3A%22XYZ%22%7D%2C0%2C532%2Cnull%5D)
-    For example to lock pitch wheel, use `synth.lockController(channel, 142, true)`. (128 + 14 = 142)
-
+Fully resets the synthesizer.
 
 ### channelPressure
 
@@ -447,9 +409,8 @@ synth.polyPressure(channel, midiNote, pressure, eventOptions);
 
 ```js
 // set channel 11 pressure on note 60 (C) to 127 (max)
-synth.polylPressure(11, 60, 127);
+synth.polyPressure(11, 60, 127);
 ```
-
 
 ### pitchWheel
 
@@ -480,17 +441,18 @@ synth.pitchWheelRange(channel, range);
 
 - channel - the MIDI channel to use. It usually ranges from 0 to 15, but it depends on the channel count.
 - range - the pitch bend range, in full semitones.
+- eventOptions - refer to [event options](#event-options). It can be undefined.
 
 **Example:**
 
 ```js
 // set the pitch bend range on channel 0 to +-12 semitones (one octave)
-synth.pitchBendRange(0, 12);
+synth.pitchWheelRange(0, 12);
 ```
 
-!!! TIP
+!!! Tip
 
-    The pitch bend range can be decimal, for example, 0.5 means += half a semitone.
+    The pitch bend range can be decimal, for example, 0.5 means +- half a semitone.
 
 ### programChange
 
@@ -502,8 +464,8 @@ synth.programChange(channel, programNumber, eventOptions);
 
 - channel - the MIDI channel to change. It usually ranges from 0 to 15, but it depends on the channel count.
 - programNumber - the MIDI program number to use.
-Ranges from 0 to 127.
-To use other banks, go
+  Ranges from 0 to 127.
+  To use other banks, go
   to [controllerChange](#controllerchange).
 - eventOptions - refer to [event options](#event-options). It can be undefined.
 
@@ -514,83 +476,39 @@ To use other banks, go
 synth.programChange(0, 16);
 ```
 
-
-### transposeChannel
-
-Transposes the channel by given number of semitones. Floating point values can be used for microtonal tuning.
-
-```js
-synth.transposeChannel(channel, semitones, force = false);
-```
-
-- channel - the MIDI channel to change. It usually ranges from 0 to 15, but it depends on the channel count.
-- semitones - number - the number of semitones to transpose the channel by.
-It can be positive or negative or zero.
-Zero resets the pitch.
-- force - defaults to false, if true transposes the channel even if it's a drum channel.
-
-**Example:**
-
-```js
-// transpose channel 1 up by 125 cents
-synth.transposeChannel(0, 1.25);
-```
-
-
-### muteChannel
-
-Mute or unmute a given channel.
-
-```js
-synth.muteChannel(channel, isMuted);
-```
-
-- channel - number - the MIDI channel to change. It usually ranges from 0 to 15, but it depends on the channel count.
-- isMuted - boolean - if the channel should be muted.
-
-
-**Example:**
-
-```js
-// set solo on channel 4
-for(const i = 0; i < synth.channelsAmount; i++)
-{
-    if(i === 3)
-    {
-        synth.muteChannel(i, false);
-    }
-    else
-    {
-        synth.muteChannel(i, true);
-    }
-}
-```
-
 ### systemExclusive
 
 Handle a MIDI System Exclusive message.
 
 ```js
-synth.systemExclusive(data, channelOffset = 0, eventOptions);
+synth.systemExclusive(data, (channelOffset = 0), eventOptions);
 ```
 
 - data - Uint8Array or `number[]`, the message byte data **Excluding the 0xF0 byte!**
 - channelOffset - number, the channel offset for the message as they usually can only address the first 16 channels.
-For example, to send a system exclusive on channel 16,
-send a system exclusive for channel 0 and specify the channel offset to be 16.
+  For example, to send a system exclusive on channel 16,
+  send a system exclusive for channel 0 and specify the channel offset to be 16.
 - eventOptions - refer to [event options](#event-options). It can be undefined.
 
-!!! TIP
+!!! Tip
 
-    Refer to [MIDI Implementation](https://spessasus.github.io/spessasynth_core/extra/midi-implementation/#supported-system-exclusives) for the list of supported System Exclusives.
+    Refer to the
+    [MIDI Implementation](https://spessasus.github.io/spessasynth_core/extra/midi-implementation/#system-exclusives)
+    for the list of supported System Exclusives.
 
 **Example:**
+
 ```js
 // send a GS DT1 Use Drums On Channel 10 (turn channel 10 into a drum channel)
-synth.systemExclusive([0x41, 0x10, 0x42, 0x12, 0x40, 0x1A, 0x15, 0x01, 0x10, 0xF7]);
+synth.systemExclusive([
+    0x41, 0x10, 0x42, 0x12, 0x40, 0x1a, 0x15, 0x01, 0x10, 0xf7
+]);
 
 // send a GS DT1 Use Drums On Channel 10 (turn channel 20 into a drum channel)
-synth.systemExclusive([0x41, 0x10, 0x42, 0x12, 0x40, 0x1A, 0x15, 0x01, 0x10, 0xF7], 10);
+synth.systemExclusive(
+    [0x41, 0x10, 0x42, 0x12, 0x40, 0x1a, 0x15, 0x01, 0x10, 0xf7],
+    10
+);
 ```
 
 ### tuneKeys
@@ -604,37 +522,20 @@ synth.tuneKeys(program, tunings);
 
 - program - the MIDI program to tune. Ranges from 0 to 127.
 - tunings - an array of objects, each containing two properties:
-  - sourceKey - the MIDI key number to tune.
-  - targetPitch - the MIDI key number of the target pitch. 
-  Note that floating values are allowed and they are specified in cents. 
-  TargetPitch of -1 sets the tuning for this key to be tuned regularly.
+    - sourceKey - the MIDI key number to tune.
+    - targetPitch - the MIDI key number of the target pitch.
+      Note that floating values are allowed and they are specified in cents.
+      TargetPitch of -1 sets the tuning for this key to be tuned regularly.
 
 **Example:**
+
 ```js
 // tune the program 81 (Saw Lead)
 // tune the MIDI note 60 (middle C) an octave and 57.78 cents up, and tune note 78 (F) to note 64 (E) and 12 cents up.
 synth.tuneKeys(81, [
     { sourceKey: 60, targetPitch: 72.5778 },
-    { sourceKey: 78, targetPitch: 64.12   }
+    { sourceKey: 78, targetPitch: 64.12 }
 ]);
-```
-
-### setDrums
-
-Toggles drums on a given channel.
-
-```js
-synth.setDrums(channel, isDrum);
-```
-
-- channel - the channel number.
-- isDrum - if the channel should be drums.
-
-**Example:**
-
-```js
-// set channel 11 to drums
-synth.setDrums(10, true);
 ```
 
 ### reverbateEverythingBecauseWhyNot
@@ -654,14 +555,14 @@ One output mode changes the synthesizer to have only a single output with 16 ste
 Every midi channel has two audio channels. So it looks like this:
 
 - MIDI channel 0:
-  - audio output 0
-  - audio output 1
+    - audio output 0
+    - audio output 1
 - MIDI channel 1:
-  - audio output 2
-  - audio output 3
+    - audio output 2
+    - audio output 3
 - MIDI channel 2:
-  - audio output 4
-  - audio output 5
+    - audio output 4
+    - audio output 5
 
 etc.
 

@@ -1,36 +1,45 @@
-## The Synthesizer Event Handler
+# The Synthesizer Event Handler
 
 The synthesizer supports event handling.
- For example, the MIDI Keyboard in the demo uses handling to visualize key-presses.
+For example, the MIDI Keyboard in the demo uses handling to visualize key-presses.
 
 It is accessible via the `synth.eventHandler` property.
 
-**[Event types can be found here](https://spessasus.github.io/spessasynth_core/spessa-synth-processor/event-types/)**
+## Event Types
 
+**[Most event types can be found here](https://spessasus.github.io/spessasynth_core/spessa-synth-processor/event-types/)**
+
+The additional ones are listed below
+
+### `soundBankError`
+
+This event is triggered when the loaded sound bank was invalid.
+
+The data is the error message from the parser, a JavaScript `Error` object.
 
 ## Managing the events
+
 ### Adding event listener
 
 ```js
 synth.eventHandler.addEvent(name, id, callback);
 ```
 
-- name - the type of the event. refer to the table below.
-- id - unique id for the event listener. Can be anything, as long as it's unique.
-- callback.
-a function that gets called on the event.
-Callback takes an `object` argument.
-The properties depend on the
-  event type.
-  Refer to the table below.
+- name - the type of the event. Refer to the [event types table](https://spessasus.github.io/spessasynth_core/spessa-synth-processor/event-types/).
+- id - a unique string identifier for this listener. Required; use it to remove the listener later or to overwrite an existing one with the same id.
+- callback - a function that gets called on the event.
+  It receives an `object` argument; the properties depend on the event type.
+  Refer to the [event types table](https://spessasus.github.io/spessasynth_core/spessa-synth-processor/event-types/).
 
 **Example:**
 
 ```js
 // log every note played
-synth.eventHandler.addEvent("noteOn", "note-on-listener", data => {
-    console.log(`Note ${data.midiNote} played for channel ${data.channel} with velocity ${data.velocity}.`)
-})
+synth.eventHandler.addEvent("noteOn", "note-on-listener", (data) => {
+    console.log(
+        `Note ${data.midiNote} played for channel ${data.channel} with velocity ${data.velocity}.`
+    );
+});
 ```
 
 ### Removing event listener
@@ -50,6 +59,7 @@ synth.eventHandler.removeEvent("noteOn", "note-on-listener");
 ```
 
 ### Delaying the event system
+
 If you need to delay the events (for example, to sync up with something),
 you can use the `timeDelay` property.
 

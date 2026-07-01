@@ -1,7 +1,9 @@
 import {
-    ALL_CHANNELS_OR_DIFFERENT_ACTION,
     BasicMIDI,
-    midiMessageTypes
+    MIDIControllers,
+    MIDIMessageTypes,
+    MIDIUtils,
+    SpessaSynthCoreUtils
 } from "spessasynth_core";
 import { songChangeType } from "./enums.js";
 import { MIDIData } from "./midi_data.js";
@@ -15,14 +17,11 @@ import type {
     WorkletSequencerEventType
 } from "./types";
 import { SeqEventHandler } from "./seq_event_handler";
-import type { BasicSynthesizer } from "../synthesizer/basic/basic_synthesizer.ts";
+import { type BasicSynthesizer } from "../synthesizer/basic/basic_synthesizer.ts";
+import { ALL_CHANNELS_OR_DIFFERENT_ACTION } from "../synthesizer/basic/synth_config.ts"; // noinspection JSUnusedGlobalSymbols
 
 // noinspection JSUnusedGlobalSymbols
 export class Sequencer {
-    /**
-     * The current MIDI data, with the exclusion of the embedded sound bank and event data.
-     */
-    public midiData?: MIDIData;
     /**
      * The current MIDI data for all songs, like the midiData property.
      */
@@ -40,12 +39,14 @@ export class Sequencer {
      */
     public readonly synth: BasicSynthesizer;
     /**
+     * The current MIDI data, with the exclusion of the embedded sound bank and event data.
+     */
+    public midiData?: MIDIData;
+    /**
      * The MIDI port to play to.
      */
     private midiOut?: { send: (data: number[]) => unknown };
-
     private isLoading = false;
-
     /**
      * Indicates if the sequencer is paused.
      * Paused if a number, undefined if playing.
@@ -57,6 +58,10 @@ export class Sequencer {
      * Absolute playback startTime, bases on the synth's time.
      */
     private absoluteStartTime: number;
+    /**
+     * For sending the messages to the correct SpessaSynthSequencer in core
+     */
+    private readonly sequencerID: number;
 
     /**
      * Creates a new MIDI sequencer for playing back MIDI files.
@@ -70,7 +75,9 @@ export class Sequencer {
         this.synth = synth;
         this.absoluteStartTime = this.synth.currentTime;
 
-        this.synth.sequencerCallbackFunction = this.handleMessage.bind(this);
+        this.sequencerID = this.synth.assignNewSequencer(
+            this.handleMessage.bind(this)
+        );
         this._skipToFirstNoteOn = options?.skipToFirstNoteOn ?? true;
 
         if (options?.initialPlaybackRate !== 1) {
@@ -88,10 +95,21 @@ export class Sequencer {
         );
     }
 
+    private _shuffledSongIndexes: number[] = [];
+
+    /**
+     * The shuffled song indexes.
+     * This is used when shuffleMode is enabled.
+     */
+    public get shuffledSongIndexes() {
+        return this._shuffledSongIndexes;
+    }
+
     private _songIndex = 0;
 
     /**
      * The current song number in the playlist.
+     * If shuffle Mode is enabled, this is the index of the shuffled song list.
      */
     public get songIndex() {
         return this._songIndex;
@@ -99,12 +117,13 @@ export class Sequencer {
 
     /**
      * The current song number in the playlist.
+     * If shuffle Mode is enabled, this is the index of the shuffled song list.
      */
     public set songIndex(value: number) {
         /**
          * Sets the song index in the playlist.
          */
-        const clamped = Math.max(0, value % this._songsAmount);
+        const clamped = Math.max(0, value % this._songCount);
         if (clamped === this._songIndex) {
             return;
         }
@@ -116,7 +135,7 @@ export class Sequencer {
         });
     }
 
-    protected _currentTempo = 120;
+    private _currentTempo = 120;
 
     /**
      * Current song's tempo in BPM.
@@ -132,14 +151,14 @@ export class Sequencer {
         return this.midiData?.duration ?? 0;
     }
 
-    protected _songsAmount = 0;
+    private _songCount = 0;
 
     // The amount of songs in the list.
-    public get songsAmount() {
-        return this._songsAmount;
+    public get songCount() {
+        return this._songCount;
     }
 
-    protected _skipToFirstNoteOn: boolean;
+    private _skipToFirstNoteOn: boolean;
 
     /**
      * Indicates if the sequencer should skip to first note on.
@@ -159,7 +178,7 @@ export class Sequencer {
     /**
      * Internal loop count marker (-1 is infinite).
      */
-    protected _loopCount = -1;
+    private _loopCount = -1;
 
     /**
      * The current remaining number of loops. -1 means infinite looping.
@@ -179,7 +198,7 @@ export class Sequencer {
     /**
      * Controls the playback's rate.
      */
-    protected _playbackRate = 1;
+    private _playbackRate = 1;
 
     /**
      * Controls the playback's rate.
@@ -199,17 +218,23 @@ export class Sequencer {
         this.recalculateStartTime(t);
     }
 
-    protected _shuffleSongs = false;
+    private _shuffleSongs = false;
 
     /**
-     * Indicates if the song order is random.
+     * Controls if the sequencer should shuffle the songs in the song list.
+     * If true, the sequencer will play the songs in a random order.
+     *
+     * Songs are shuffled on a `loadNewSongList` call.
      */
     public get shuffleSongs() {
         return this._shuffleSongs;
     }
 
     /**
-     * Indicates if the song order is random.
+     * Controls if the sequencer should shuffle the songs in the song list.
+     * If true, the sequencer will play the songs in a random order.
+     *
+     * Songs are shuffled on a `loadNewSongList` call.
      */
     public set shuffleSongs(value: boolean) {
         this._shuffleSongs = value;
@@ -305,7 +330,7 @@ export class Sequencer {
         this.midiData = undefined;
         this.sendMessage("loadNewSongList", midiBuffers);
         this._songIndex = 0;
-        this._songsAmount = midiBuffers.length;
+        this._songCount = midiBuffers.length;
     }
 
     /**
@@ -316,7 +341,6 @@ export class Sequencer {
         this.resetMIDIOutput();
         this.midiOut = output;
         this.sendMessage("changeMIDIMessageSending", output !== undefined);
-        this.currentTime -= 0.1;
     }
 
     /**
@@ -340,68 +364,88 @@ export class Sequencer {
         this.sendMessage("play", null);
     }
 
-    protected handleMessage(m: SequencerReturnMessage) {
+    private handleMessage(m: SequencerReturnMessage) {
         switch (m.type) {
-            case "midiMessage":
+            case "midiMessage": {
                 const midiEventData = m.data.message as number[];
-                if (this.midiOut) {
-                    if (midiEventData[0] >= 0x80) {
-                        this.midiOut.send(midiEventData);
-                        return;
-                    }
+                if (this.midiOut && midiEventData[0] >= 0x80) {
+                    this.midiOut.send(midiEventData);
+                    return;
                 }
                 break;
+            }
 
-            case "songChange":
+            case "songChange": {
                 this._songIndex = m.data.songIndex;
-                const songChangeData = this.songListData[this._songIndex];
+                const idx = this._shuffleSongs
+                    ? this._shuffledSongIndexes[this._songIndex]
+                    : this._songIndex;
+                const songChangeData = this.songListData[idx];
                 this.midiData = songChangeData;
                 this.isLoading = false;
                 this.absoluteStartTime = 0;
                 this.callEventInternal("songChange", songChangeData);
                 break;
+            }
 
-            case "timeChange":
+            case "sync": {
+                if (Math.abs(m.data - this.currentTime) > 0.05)
+                    this.recalculateStartTime(m.data);
+                break;
+            }
+
+            case "timeChange": {
                 // Message data is absolute time
                 const time = m.data.newTime;
                 this.recalculateStartTime(time);
                 this.callEventInternal("timeChange", time);
                 break;
+            }
 
-            case "pause":
+            case "pause": {
                 this.pausedTime = this.currentTime;
                 this.isFinished = m.data.isFinished;
                 if (this.isFinished) {
                     this.callEventInternal("songEnded", null);
                 }
                 break;
+            }
 
-            case "midiError":
+            case "midiError": {
                 this.callEventInternal("midiError", m.data);
-                throw new Error(`MIDI parsing error:  ${m.data}`);
+                break;
+            }
 
-            case "getMIDI":
+            case "getMIDI": {
                 if (this.getMIDICallback) {
                     this.getMIDICallback(BasicMIDI.copyFrom(m.data));
                 }
                 break;
+            }
 
-            case "metaEvent":
+            case "metaEvent": {
                 const event = m.data.event;
                 switch (event.statusByte) {
-                    case midiMessageTypes.text:
-                    case midiMessageTypes.lyric:
-                    case midiMessageTypes.copyright:
-                    case midiMessageTypes.trackName:
-                    case midiMessageTypes.marker:
-                    case midiMessageTypes.cuePoint:
-                    case midiMessageTypes.instrumentName:
-                    case midiMessageTypes.programName:
+                    case MIDIMessageTypes.setTempo: {
+                        this._currentTempo =
+                            60_000_000 /
+                            SpessaSynthCoreUtils.readBigEndian(event.data, 3);
+                        break;
+                    }
+
+                    case MIDIMessageTypes.text:
+                    case MIDIMessageTypes.lyric:
+                    case MIDIMessageTypes.copyright:
+                    case MIDIMessageTypes.trackName:
+                    case MIDIMessageTypes.marker:
+                    case MIDIMessageTypes.cuePoint:
+                    case MIDIMessageTypes.instrumentName:
+                    case MIDIMessageTypes.programName: {
                         if (!this.midiData) {
                             break;
                         }
                         let lyricsIndex = -1;
-                        if (event.statusByte === midiMessageTypes.lyric) {
+                        if (event.statusByte === MIDIMessageTypes.lyric) {
                             lyricsIndex = Math.min(
                                 this.midiData.lyrics.findIndex(
                                     (l) => l.ticks === event.ticks
@@ -421,8 +465,8 @@ export class Sequencer {
                         // If it's a karaoke file
                         if (
                             this.midiData.isKaraokeFile &&
-                            (event.statusByte === midiMessageTypes.text ||
-                                event.statusByte === midiMessageTypes.lyric)
+                            (event.statusByte === MIDIMessageTypes.text ||
+                                event.statusByte === MIDIMessageTypes.lyric)
                         ) {
                             lyricsIndex = Math.min(
                                 this.midiData.lyrics.findIndex(
@@ -436,47 +480,66 @@ export class Sequencer {
                             lyricsIndex
                         });
                         break;
+                    }
                 }
                 this.callEventInternal("metaEvent", {
                     event: m.data.event,
                     trackNumber: m.data.trackIndex
                 });
                 break;
+            }
 
-            case "loopCountChange":
+            case "loopCountChange": {
                 this._loopCount = m.data.newCount;
-                if (this._loopCount === 0) {
-                }
                 break;
+            }
 
-            case "songListChange":
+            case "songListChange": {
                 // Remap to MIDI data again as cloned objects don't get methods.
                 this.songListData = m.data.newSongList.map(
                     (m) => new MIDIData(m)
                 );
-                this.midiData = this.songListData[this._songIndex];
+                this._shuffledSongIndexes = m.data.shuffledSongIndexes;
                 break;
+            }
 
-            default:
+            default: {
                 break;
+            }
         }
     }
 
-    protected callEventInternal<
+    private callEventInternal<
         EventType extends keyof WorkletSequencerEventType
     >(type: EventType, data: WorkletSequencerEventType[EventType]) {
         this.eventHandler.callEventInternal(type, data);
     }
 
-    protected resetMIDIOutput() {
+    private resetMIDIOutput() {
         if (!this.midiOut) {
             return;
         }
         for (let i = 0; i < 16; i++) {
-            this.midiOut.send([midiMessageTypes.controllerChange | i, 120, 0]); // All notes off
-            this.midiOut.send([midiMessageTypes.controllerChange | i, 123, 0]); // All sound off
+            this.midiOut.send([
+                MIDIMessageTypes.controllerChange | i,
+                MIDIControllers.allNotesOff,
+                0
+            ]); // All notes off
+            this.midiOut.send([
+                MIDIMessageTypes.controllerChange | i,
+                MIDIControllers.resetAllControllers,
+                0
+            ]); // Reset all controllers
         }
-        this.midiOut.send([midiMessageTypes.reset]); // Reset
+        this.midiOut.send([
+            MIDIMessageTypes.systemExclusive,
+            ...MIDIUtils.gs(
+                0x40, // System parameter - Address
+                0x00, // Global mode parameter -  Address
+                0x7f, // MODE SET - Address
+                [0x00] // 00 = GS Reset - Data
+            )
+        ]);
     }
 
     private recalculateStartTime(time: number) {
@@ -499,7 +562,8 @@ export class Sequencer {
             type: "sequencerSpecific",
             data: {
                 type: messageType,
-                data: messageData
+                data: messageData,
+                id: this.sequencerID
             } as SequencerMessage
         });
     }

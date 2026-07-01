@@ -7,7 +7,8 @@ import type {
 import { renderAudioWorker } from "./render_audio_worker.ts";
 import {
     BasicSynthesizerCore,
-    type PostMessageSynthCore
+    type PostMessageSynthCore,
+    SEQUENCER_SYNC_INTERVAL
 } from "../basic/basic_synthesizer_core.ts";
 import { writeDLSWorker, writeSF2Worker } from "./write_sf_worker.ts";
 import { writeRMIDIWorker } from "./write_rmi_worker.ts";
@@ -47,15 +48,15 @@ export class WorkerSynthesizerCore extends BasicSynthesizerCore {
         super(
             synthesizerConfiguration.sampleRate,
             {
-                enableEventSystem: true,
-                enableEffects: true,
+                effectsEnabled: true,
+                eventsEnabled: true,
                 initialTime: synthesizerConfiguration.initialTime
             },
             mainThreadCallback as PostMessageSynthCore
         );
 
         this.workletMessagePort = workletMessagePort;
-        this.workletMessagePort.onmessage = this.renderAndSendChunk.bind(this);
+        this.workletMessagePort.onmessage = this.process.bind(this);
         this.compressionFunction = compressionFunction;
         void this.synthesizer.processorInitialized.then(() => {
             this.postReady("sf3Decoder", null);
@@ -69,22 +70,21 @@ export class WorkerSynthesizerCore extends BasicSynthesizerCore {
      */
     public handleMessage(m: BasicSynthesizerMessage) {
         switch (m.type) {
-            case "renderAudio":
+            case "renderAudio": {
                 const rendered = renderAudioWorker.call(
                     this,
                     m.data.sampleRate,
                     m.data.options
                 );
                 const transferable: Transferable[] = [];
-                rendered.reverb.forEach((r) => transferable.push(r.buffer));
-                rendered.chorus.forEach((c) => transferable.push(c.buffer));
-                rendered.dry.forEach((d) =>
-                    transferable.push(...d.map((c) => c.buffer))
-                );
+                for (const r of rendered.effects) transferable.push(r.buffer);
+                for (const d of rendered.dry)
+                    transferable.push(...d.map((c) => c.buffer));
                 this.postReady("renderAudio", rendered, transferable);
                 break;
+            }
 
-            case "writeRMIDI":
+            case "writeRMIDI": {
                 this.stopAudioLoop();
                 void writeRMIDIWorker.call(this, m.data).then((data) => {
                     this.postReady(
@@ -98,8 +98,9 @@ export class WorkerSynthesizerCore extends BasicSynthesizerCore {
                     this.startAudioLoop();
                 });
                 break;
+            }
 
-            case "writeSF2":
+            case "writeSF2": {
                 this.stopAudioLoop();
                 void writeSF2Worker.call(this, m.data).then((data) => {
                     this.postReady(
@@ -117,40 +118,37 @@ export class WorkerSynthesizerCore extends BasicSynthesizerCore {
                     this.startAudioLoop();
                 });
                 break;
+            }
 
-            case "writeDLS":
+            case "writeDLS": {
                 this.stopAudioLoop();
-                void writeDLSWorker.call(this, m.data).then((data) => {
-                    this.postReady(
-                        "workerSynthWriteFile",
-                        {
-                            binary: data.binary,
-                            fileName: data.bank.soundBankInfo.name + ".dls"
-                        },
-                        [data.binary]
-                    );
-                    this.startAudioLoop();
-                });
+                const data = writeDLSWorker.call(this, m.data);
+                this.postReady(
+                    "workerSynthWriteFile",
+                    {
+                        binary: data.binary,
+                        fileName: data.bank.soundBankInfo.name + ".dls"
+                    },
+                    [data.binary]
+                );
+                this.startAudioLoop();
                 break;
+            }
 
-            default:
+            default: {
                 super.handleMessage(m);
+            }
         }
     }
 
     protected getBank(opts: WorkerBankWriteOptions): BasicSoundBank {
-        let sf;
-        if (
-            opts.writeEmbeddedSoundBank &&
-            this.sequencer.midiData?.embeddedSoundBank
-        ) {
-            sf = SoundBankLoader.fromArrayBuffer(
-                this.sequencer.midiData.embeddedSoundBank
-            );
-        } else
-            sf = this.synthesizer.soundBankManager.soundBankList.find(
-                (b) => b.id === opts.bankID
-            )?.soundBank;
+        const sq = this.sequencers[opts.sequencerID];
+        const sf =
+            opts.writeEmbeddedSoundBank && sq.midiData?.embeddedSoundBank
+                ? SoundBankLoader.fromArrayBuffer(sq.midiData.embeddedSoundBank)
+                : this.synthesizer.soundBankManager.soundBankList.find(
+                      (b) => b.id === opts.bankID
+                  )?.soundBank;
         if (!sf) {
             const e = new Error(
                 `${opts.bankID} does not exist in the sound bank list!`
@@ -158,7 +156,7 @@ export class WorkerSynthesizerCore extends BasicSynthesizerCore {
             this.post({
                 type: "soundBankError",
                 data: e,
-                currentTime: this.synthesizer.currentSynthTime
+                currentTime: this.synthesizer.currentTime
             });
             throw e;
         }
@@ -167,13 +165,15 @@ export class WorkerSynthesizerCore extends BasicSynthesizerCore {
 
     protected stopAudioLoop() {
         this.synthesizer.stopAllChannels(true);
-        this.sequencer.pause();
+        for (const seq of this.sequencers) {
+            seq.pause();
+        }
         this.alive = false;
     }
 
     protected startAudioLoop() {
         this.alive = true;
-        this.renderAndSendChunk();
+        this.process();
     }
 
     protected destroy() {
@@ -183,39 +183,72 @@ export class WorkerSynthesizerCore extends BasicSynthesizerCore {
         super.destroy();
     }
 
-    protected renderAndSendChunk() {
+    protected process() {
         if (!this.alive) {
             return;
         }
         // Data is encoded into a single f32 array as follows
-        // RevL, revR
-        // ChrL, chrR,
+        // WetL, WetR,
         // Dry1L, dry1R
         // DryNL, dryNR
         // Dry16L, dry16R
         // To improve performance
         const byteStep = BLOCK_SIZE * Float32Array.BYTES_PER_ELEMENT;
-        const data = new Float32Array(BLOCK_SIZE * 36);
+        const data = new Float32Array(BLOCK_SIZE * 34);
         let byteOffset = 0;
-        const revR = new Float32Array(data.buffer, byteOffset, BLOCK_SIZE);
+        const wetR = new Float32Array(data.buffer, byteOffset, BLOCK_SIZE);
         byteOffset += byteStep;
-        const revL = new Float32Array(data.buffer, byteOffset, BLOCK_SIZE);
-        const rev = [revL, revR];
+        const wetL = new Float32Array(data.buffer, byteOffset, BLOCK_SIZE);
         byteOffset += byteStep;
-        const chrL = new Float32Array(data.buffer, byteOffset, BLOCK_SIZE);
-        byteOffset += byteStep;
-        const chrR = new Float32Array(data.buffer, byteOffset, BLOCK_SIZE);
-        const chr = [chrL, chrR];
         const dry: AudioChunks = [];
         for (let i = 0; i < 16; i++) {
-            byteOffset += byteStep;
             const dryL = new Float32Array(data.buffer, byteOffset, BLOCK_SIZE);
             byteOffset += byteStep;
+
             const dryR = new Float32Array(data.buffer, byteOffset, BLOCK_SIZE);
+            byteOffset += byteStep;
+
             dry.push([dryL, dryR]);
         }
-        this.sequencer.processTick();
-        this.synthesizer.renderAudioSplit(rev, chr, dry);
+        for (const seq of this.sequencers) {
+            seq.processTick();
+        }
+        this.synthesizer.processSplit(dry, wetL, wetR);
         this.workletMessagePort.postMessage(data, [data.buffer]);
+
+        const t = this.synthesizer.currentTime;
+        if (
+            this.eventsEnabled &&
+            t - this.lastSequencerSync > SEQUENCER_SYNC_INTERVAL
+        ) {
+            for (let id = 0; id < this.sequencers.length; id++) {
+                this.post({
+                    type: "sequencerReturn",
+                    data: {
+                        type: "sync",
+                        data: this.sequencers[id].currentTime,
+                        id
+                    },
+                    currentTime: t
+                });
+            }
+            this.lastSequencerSync = t;
+        }
+
+        // Update voice count
+        const c = this.synthesizer.midiChannels;
+        const cv = this.voiceCounts;
+        let updateChannels = false;
+        for (let i = 0; i < c.length; i++) {
+            updateChannels ||= c[i].voiceCount !== cv[i];
+            cv[i] = c[i].voiceCount;
+        }
+        if (updateChannels) {
+            this.post({
+                type: "voiceCountChange",
+                currentTime: t,
+                data: cv
+            });
+        }
     }
 }

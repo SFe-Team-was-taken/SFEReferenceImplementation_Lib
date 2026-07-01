@@ -1,37 +1,43 @@
 import { WorkletKeyModifierManagerWrapper } from "./key_modifier_manager.ts";
 import { SoundBankManager } from "./sound_bank_manager.ts";
-import { SynthEventHandler } from "./synth_event_handler.ts";
 import {
-    ALL_CHANNELS_OR_DIFFERENT_ACTION,
-    type ChannelProperty,
-    DEFAULT_MASTER_PARAMETERS,
-    DEFAULT_PERCUSSION,
-    type MasterParameterType,
+    type ProcessorEventCallback,
+    SynthEventHandler
+} from "./synth_event_handler.ts";
+import {
+    type ChannelMIDIParameter,
+    DEFAULT_GLOBAL_MIDI_PARAMETERS,
+    DEFAULT_GLOBAL_SYSTEM_PARAMETERS,
+    type GlobalMIDIParameter,
+    type GlobalSystemParameter,
     type MIDIController,
-    midiControllers,
-    midiMessageTypes,
-    type PresetList,
-    SpessaSynthCoreUtils as util,
+    MIDIControllers,
+    MIDIMessageTypes,
+    type MIDIPatchFull,
+    SpessaLog,
+    type SynthesizerSnapshot,
     type SynthMethodOptions
 } from "spessasynth_core";
 import type { SequencerReturnMessage } from "../../sequencer/types.ts";
-import type { SynthConfig } from "../audio_effects/types.ts";
-import { ChorusProcessor } from "../audio_effects/chorus.ts";
-import { DEFAULT_SYNTH_CONFIG } from "../audio_effects/effects_config.ts";
+import type { SynthConfig } from "./types.ts";
 import type {
     BasicSynthesizerMessage,
     BasicSynthesizerReturnMessage,
+    SynthesizerEventData,
     SynthesizerProgress,
     SynthesizerReturn
 } from "../types.ts";
-import { consoleColors } from "../../utils/other.ts";
+import { ConsoleColors } from "../../utils/other.ts";
 import { fillWithDefaults } from "../../utils/fill_with_defaults.ts";
-import { ReverbProcessor } from "../audio_effects/reverb.ts";
-import { LibSynthesizerSnapshot } from "./snapshot.ts";
+import { LibMIDIChannel } from "./lib_midi_channel.ts";
+import { ALL_CHANNELS_OR_DIFFERENT_ACTION } from "./synth_config.ts";
 
 const DEFAULT_SYNTH_METHOD_OPTIONS: SynthMethodOptions = {
     time: 0
 };
+
+const SPESSASYNTH_LIB_HANDLER = (event: string) =>
+    `SPESSASYNTH_LIB_HANDLE_${event}_${Math.random()}`;
 
 // The "remote controller" of a given processor and abstraction for both synth engines.
 export abstract class BasicSynthesizer {
@@ -56,31 +62,25 @@ export abstract class BasicSynthesizer {
     /**
      * Synth's current channel properties.
      */
-    public readonly channelProperties: ChannelProperty[] = [];
+    public readonly midiChannels: LibMIDIChannel[] = [];
     /**
      * The current preset list.
      */
-    public presetList: PresetList = [];
+    public presetList: MIDIPatchFull[] = [];
+
     /**
      * INTERNAL USE ONLY!
+     * @internal
+     * All sequencer callbacks
      */
-    public sequencerCallbackFunction?: (m: SequencerReturnMessage) => unknown;
+    public sequencers = new Array<(m: SequencerReturnMessage) => unknown>();
     /**
      * Resolves when the synthesizer is ready.
      */
     public readonly isReady: Promise<unknown>;
     /**
-     * Synthesizer's reverb processor.
-     * Undefined if reverb is disabled.
-     */
-    public readonly reverbProcessor?: ReverbProcessor;
-    /**
-     * Synthesizer's chorus processor.
-     * Undefined if chorus is disabled.
-     */
-    public readonly chorusProcessor?: ChorusProcessor;
-    /**
      * INTERNAL USE ONLY!
+     * @internal
      */
     public readonly post: (
         data: BasicSynthesizerMessage,
@@ -92,21 +92,15 @@ export abstract class BasicSynthesizer {
      * what does that mean?
      * e.g., if outputsAmount is 16, then channel's 16 audio data will be sent to channel 0
      */
-    protected readonly _outputsAmount = 16;
-    /**
-     * The current amount of MIDI channels the synthesizer has.
-     */
-    public channelsAmount = this._outputsAmount;
-    protected readonly masterParameters: MasterParameterType = {
-        ...DEFAULT_MASTER_PARAMETERS
+    protected readonly _outputCount = 16;
+    protected readonly _systemParameters: GlobalSystemParameter = {
+        ...DEFAULT_GLOBAL_SYSTEM_PARAMETERS
     };
-
     // Resolve map, waiting for the worklet to confirm the operation
     protected resolveMap = new Map<
         keyof SynthesizerReturn,
         (data: SynthesizerReturn[keyof SynthesizerReturn]) => unknown
     >();
-
     protected renderingProgressTracker = new Map<
         keyof SynthesizerProgress,
         {
@@ -130,96 +124,102 @@ export abstract class BasicSynthesizer {
         ) => unknown,
         config: SynthConfig
     ) {
-        util.SpessaSynthInfo(
+        SpessaLog.info(
             "%cInitializing SpessaSynth synthesizer...",
-            consoleColors.info
+            ConsoleColors.info
         );
         this.context = worklet.context;
         this.worklet = worklet;
         this.post = postFunction;
 
+        // Used in child classes
+        void config;
+
         this.isReady = new Promise((resolve) =>
             this.awaitWorkerResponse("sf3Decoder", resolve)
         );
-
-        // Initialize effects configuration
-        const synthConfig = fillWithDefaults(config, DEFAULT_SYNTH_CONFIG);
 
         // Set up message handling and managers
         this.worklet.port.onmessage = (
             e: MessageEvent<BasicSynthesizerReturnMessage>
         ) => this.handleMessage(e.data);
 
-        // Connect worklet outputs
-        if (synthConfig.initializeReverbProcessor) {
-            this.reverbProcessor = new ReverbProcessor(this.context);
-            this.isReady = Promise.all([
-                this.isReady,
-                this.reverbProcessor.isReady
-            ]);
-            this.worklet.connect(this.reverbProcessor.input, 0);
-        }
-        if (synthConfig.initializeChorusProcessor) {
-            this.chorusProcessor = new ChorusProcessor(this.context);
-            this.worklet.connect(this.chorusProcessor.input, 1);
-        }
-
         // Create initial channels
-        for (let i = 0; i < this.channelsAmount; i++) {
-            this.addNewChannelInternal(false);
-        }
-        this.channelProperties[DEFAULT_PERCUSSION].isDrum = true;
+        for (let i = 0; i < 16; i++) this.addNewChannelInternal(false);
 
         // Attach event handlers
-        this.eventHandler.addEvent(
-            "newChannel",
-            `synth-new-channel-${Math.random()}`,
-            () => {
-                this.channelsAmount++;
-            }
-        );
-        this.eventHandler.addEvent(
+        this.registerInternalEvent("channelAdded", () => {
+            this.addNewChannelInternal(false);
+        });
+        this.registerInternalEvent(
             "presetListChange",
-            `synth-preset-list-change-${Math.random()}`,
-            (e) => {
-                this.presetList = [...e];
-            }
+            (e) => (this.presetList = [...e])
         );
-        this.eventHandler.addEvent(
-            "masterParameterChange",
-            `synth-master-parameter-change-${Math.random()}`,
-            <P extends keyof MasterParameterType>(e: {
+        this.registerInternalEvent(
+            "globalParamChange",
+            <P extends keyof GlobalMIDIParameter>(e: {
                 parameter: P;
-                value: MasterParameterType[P];
-            }) => {
-                this.masterParameters[e.parameter] = e.value;
-            }
+                value: GlobalMIDIParameter[P];
+            }) => (this._midiParameters[e.parameter] = e.value)
         );
-        this.eventHandler.addEvent(
-            "channelPropertyChange",
-            `synth-channel-property-change-${Math.random()}`,
-            (e) => {
-                this.channelProperties[e.channel] = e.property;
+        this.registerInternalEvent(
+            "channelParamChange",
+            <P extends keyof ChannelMIDIParameter>(e: {
+                channel: number;
+                parameter: P;
+                value: ChannelMIDIParameter[P];
+            }) =>
+                this.midiChannels[e.channel].setMIDIParameter(
+                    e.parameter,
+                    e.value
+                )
+        );
+        this.registerInternalEvent(
+            "programChange",
+            (e) =>
+                (this.midiChannels[e.channel].patch = {
+                    ...e
+                })
+        );
+        this.registerInternalEvent("reset", () => {
+            for (const c of this.midiChannels) c.reset();
+            this._midiParameters = {
+                ...DEFAULT_GLOBAL_MIDI_PARAMETERS
+            };
+        });
+    }
 
-                this._voicesAmount = this.channelProperties.reduce(
-                    (sum, voices) => sum + voices.voicesAmount,
-                    0
-                );
-            }
-        );
+    protected _midiParameters: GlobalMIDIParameter = {
+        ...DEFAULT_GLOBAL_MIDI_PARAMETERS
+    };
+
+    // noinspection JSUnusedGlobalSymbols
+    /**
+     * The global MIDI parameters of the synthesizer.
+     * These are only editable via MIDI messages.
+     */
+    public get midiParameters(): Readonly<GlobalMIDIParameter> {
+        return this._midiParameters;
+    }
+
+    /**
+     * The current channel count of the synthesizer.
+     */
+    public get channelCount() {
+        return this.midiChannels.length;
     }
 
     /**
      * Current voice amount
      */
-    protected _voicesAmount = 0;
+    protected _voiceCount = 0;
 
     // noinspection JSUnusedGlobalSymbols
     /**
      * The current number of voices playing.
      */
-    public get voicesAmount() {
-        return this._voicesAmount;
+    public get voiceCount() {
+        return this._voiceCount;
     }
 
     /**
@@ -229,15 +229,22 @@ export abstract class BasicSynthesizer {
         return this.context.currentTime;
     }
 
+    // noinspection JSUnusedGlobalSymbols
+    /**
+     * The global system parameters of the synthesizer.
+     * These are only editable via the API.
+     */
+    public get systemParameters(): Readonly<GlobalSystemParameter> {
+        return this._systemParameters;
+    }
+
     /**
      * Connects from a given node.
      * @param destinationNode The node to connect to.
      */
     public connect(destinationNode: AudioNode) {
-        this.reverbProcessor?.connect(destinationNode);
-        this.chorusProcessor?.connect(destinationNode);
-        //Connect all other worklet outputs
-        for (let i = 2; i < this.channelsAmount + 2; i++) {
+        // Connect all other worklet outputs (effects + 16 channels)
+        for (let i = 0; i < 17; i++) {
             this.worklet.connect(destinationNode, i);
         }
         return destinationNode;
@@ -250,15 +257,11 @@ export abstract class BasicSynthesizer {
      */
     public disconnect(destinationNode?: AudioNode) {
         if (!destinationNode) {
-            this.reverbProcessor?.disconnect();
-            this.chorusProcessor?.disconnect();
             this.worklet.disconnect();
             return undefined;
         }
-        this.reverbProcessor?.disconnect(destinationNode);
-        this.chorusProcessor?.disconnect(destinationNode);
         // Disconnect all other worklet outputs
-        for (let i = 2; i < this.channelsAmount + 2; i++) {
+        for (let i = 0; i < 17; i++) {
             this.worklet.disconnect(destinationNode, i);
         }
         return destinationNode;
@@ -289,39 +292,48 @@ export abstract class BasicSynthesizer {
 
     // noinspection JSUnusedGlobalSymbols
     /**
-     * Gets a master parameter from the synthesizer.
-     * @param type The parameter to get.
-     * @returns The parameter value.
+     * Locks or unlocks a given Global MIDI Parameter.
+     * This prevents any changes to it until it's unlocked.
+     * @param parameter The Global MIDI Parameter to lock.
+     * @param isLocked If the parameter should be locked.
      */
-    public getMasterParameter<K extends keyof MasterParameterType>(
-        type: K
-    ): MasterParameterType[K] {
-        return this.masterParameters[type];
+    public lockMIDIParameter<P extends keyof GlobalMIDIParameter>(
+        parameter: P,
+        isLocked: boolean
+    ) {
+        this.post({
+            type: "lockGlobalMIDIParameter",
+            data: {
+                parameter,
+                isLocked
+            },
+            channelNumber: ALL_CHANNELS_OR_DIFFERENT_ACTION
+        });
     }
 
     // noinspection JSUnusedGlobalSymbols
     /**
-     * Sets a master parameter to a given value.
-     * @param type The parameter to set.
+     * Sets a system parameter to a given value.
+     * @param parameter The parameter to set.
      * @param value The value to set.
      */
-    public setMasterParameter<K extends keyof MasterParameterType>(
-        type: K,
-        value: MasterParameterType[K]
+    public setSystemParameter<K extends keyof GlobalSystemParameter>(
+        parameter: K,
+        value: GlobalSystemParameter[K]
     ) {
-        this.masterParameters[type] = value;
+        this._systemParameters[parameter] = value;
         this.post({
-            type: "setMasterParameter",
+            type: "setGlobalSystemParameter",
             channelNumber: ALL_CHANNELS_OR_DIFFERENT_ACTION,
             data: {
-                type,
-                data: value
+                parameter,
+                value
             } as {
-                [K in keyof MasterParameterType]: {
-                    type: K;
-                    data: MasterParameterType[K];
+                [K in keyof GlobalSystemParameter]: {
+                    parameter: K;
+                    value: GlobalSystemParameter[K];
                 };
-            }[keyof MasterParameterType]
+            }[keyof GlobalSystemParameter]
         });
     }
 
@@ -329,17 +341,10 @@ export abstract class BasicSynthesizer {
     /**
      * Gets a complete snapshot of the synthesizer, effects.
      */
-    public async getSnapshot(): Promise<LibSynthesizerSnapshot> {
+    public async getSnapshot(): Promise<SynthesizerSnapshot> {
         return new Promise((resolve) => {
             this.awaitWorkerResponse("synthesizerSnapshot", (s) => {
-                const snapshot = new LibSynthesizerSnapshot(
-                    s.channelSnapshots,
-                    s.masterParameters,
-                    s.keyMappings,
-                    this.chorusProcessor?.config,
-                    this.reverbProcessor?.config
-                );
-                resolve(snapshot);
+                resolve(s);
             });
             this.post({
                 type: "requestSynthesizerSnapshot",
@@ -358,71 +363,55 @@ export abstract class BasicSynthesizer {
     }
 
     /**
-     * Sets custom vibrato for the channel.
-     * @param channel The channel number.
-     * @param value The vibrato parameters.
+     * Connects a given channel output to the given audio node.
+     * Note that this output is only meant for visualization and may be silent when Insertion Effect for this channel is enabled.
+     * @param targetNode The node to connect to.
+     * @param channelNumber The channel number to connect to, will be rolled over if value is greater than 15.
+     * @returns The target node.
      */
-    public setVibrato(
-        channel: number,
-        value: { delay: number; depth: number; rate: number }
-    ) {
-        this.post({
-            channelNumber: channel,
-            type: "setChannelVibrato",
-            data: value
-        });
+    public connectChannel(targetNode: AudioNode, channelNumber: number) {
+        this.worklet.connect(targetNode, (channelNumber % 16) + 1);
+        return targetNode;
     }
 
     /**
-     * Connects the individual audio outputs to the given audio nodes. In the app, it's used by the renderer.
+     * Disconnects a given channel output to the given audio node.
+     * @param targetNode The node to disconnect from.
+     * @param channelNumber The channel number to connect to, will be rolled over if value is greater than 15.
+     */
+    public disconnectChannel(targetNode: AudioNode, channelNumber: number) {
+        this.worklet.disconnect(targetNode, (channelNumber % 16) + 1);
+    }
+
+    /**
+     * Connects the individual audio outputs to the given audio nodes.
+     * Note that these outputs is only meant for visualization and may be silent when Insertion Effect for this channel is enabled.
      * @param audioNodes Exactly 16 outputs.
      */
     public connectIndividualOutputs(audioNodes: AudioNode[]) {
-        if (audioNodes.length !== this._outputsAmount) {
+        if (audioNodes.length !== this._outputCount) {
             throw new Error(`input nodes amount differs from the system's outputs amount!
-            Expected ${this._outputsAmount} got ${audioNodes.length}`);
+            Expected ${this._outputCount} got ${audioNodes.length}`);
         }
-        for (
-            let outputNumber = 0;
-            outputNumber < this._outputsAmount;
-            outputNumber++
-        ) {
-            // + 2 because chorus and reverb come first!
-            this.worklet.connect(audioNodes[outputNumber], outputNumber + 2);
+        for (let channel = 0; channel < this._outputCount; channel++) {
+            // + 1 because effects come first!
+            this.connectChannel(audioNodes[channel], channel);
         }
     }
 
     /**
-     * Disconnects the individual audio outputs to the given audio nodes. In the app, it's used by the renderer.
+     * Disconnects the individual audio outputs from the given audio nodes.
      * @param audioNodes Exactly 16 outputs.
      */
     public disconnectIndividualOutputs(audioNodes: AudioNode[]) {
-        if (audioNodes.length !== this._outputsAmount) {
+        if (audioNodes.length !== this._outputCount) {
             throw new Error(`input nodes amount differs from the system's outputs amount!
-            Expected ${this._outputsAmount} got ${audioNodes.length}`);
+            Expected ${this._outputCount} got ${audioNodes.length}`);
         }
-        for (
-            let outputNumber = 0;
-            outputNumber < this._outputsAmount;
-            outputNumber++
-        ) {
-            // + 2 because chorus and reverb come first!
-            this.worklet.disconnect(audioNodes[outputNumber], outputNumber + 2);
+        for (let channel = 0; channel < this._outputCount; channel++) {
+            // + 1 because effects come first!
+            this.disconnectChannel(audioNodes[channel], channel);
         }
-    }
-
-    // noinspection JSUnusedGlobalSymbols
-    /**
-     * Disables the GS NRPN parameters like vibrato or drum key tuning.
-     */
-    public disableGSNPRNParams() {
-        // Rate -1 disables, see worklet_message.js line 9
-        // Channel -1 is all
-        this.setVibrato(ALL_CHANNELS_OR_DIFFERENT_ACTION, {
-            depth: 0,
-            rate: -1,
-            delay: 0
-        });
     }
 
     /**
@@ -436,7 +425,7 @@ export abstract class BasicSynthesizer {
         channelOffset = 0,
         eventOptions: SynthMethodOptions = DEFAULT_SYNTH_METHOD_OPTIONS
     ) {
-        this._sendInternal(message, channelOffset, false, eventOptions);
+        this._sendInternal(message, channelOffset, eventOptions);
     }
 
     /**
@@ -457,7 +446,7 @@ export abstract class BasicSynthesizer {
         midiNote %= 128;
         velocity %= 128;
         this.sendMessage(
-            [midiMessageTypes.noteOn | ch, midiNote, velocity],
+            [MIDIMessageTypes.noteOn | ch, midiNote, velocity],
             offset,
             eventOptions
         );
@@ -467,13 +456,11 @@ export abstract class BasicSynthesizer {
      * Stops playing a note.
      * @param channel Usually 0-15: the channel of the note.
      * @param midiNote {number} 0-127 the key number of the note.
-     * @param force Instantly kills the note if true.
      * @param eventOptions Additional options for this command.
      */
     public noteOff(
         channel: number,
         midiNote: number,
-        force = false,
         eventOptions: SynthMethodOptions = DEFAULT_SYNTH_METHOD_OPTIONS
     ) {
         midiNote %= 128;
@@ -481,9 +468,8 @@ export abstract class BasicSynthesizer {
         const ch = channel % 16;
         const offset = channel - ch;
         this._sendInternal(
-            [midiMessageTypes.noteOff | ch, midiNote],
+            [MIDIMessageTypes.noteOff | ch, midiNote],
             offset,
-            force,
             eventOptions
         );
     }
@@ -503,70 +489,40 @@ export abstract class BasicSynthesizer {
     /**
      * Changes the given controller
      * @param channel Usually 0-15: the channel to change the controller.
-     * @param controllerNumber 0-127 the MIDI CC number.
-     * @param controllerValue 0-127 the controller value.
-     * @param force Forces the controller-change message, even if it's locked or gm system is set and the cc is bank select.
+     * @param controller 0-127 the MIDI CC number.
+     * @param value 0-127 the controller value.
      * @param eventOptions Additional options for this command.
      */
     public controllerChange(
         channel: number,
-        controllerNumber: MIDIController,
-        controllerValue: number,
-        force = false,
+        controller: MIDIController,
+        value: number,
         eventOptions: SynthMethodOptions = DEFAULT_SYNTH_METHOD_OPTIONS
     ) {
-        if (controllerNumber > 127 || controllerNumber < 0) {
-            throw new Error(`Invalid controller number: ${controllerNumber}`);
+        if (controller > 127 || controller < 0) {
+            throw new Error(`Invalid controller number: ${controller}`);
         }
-        controllerValue = Math.floor(controllerValue) % 128;
-        controllerNumber = Math.floor(controllerNumber) % 128;
+        value = Math.floor(value) % 128;
+        controller = Math.floor(controller) % 128;
         // Controller change has its own message for the force property
         const ch = channel % 16;
         const offset = channel - ch;
         this._sendInternal(
-            [
-                midiMessageTypes.controllerChange | ch,
-                controllerNumber,
-                controllerValue
-            ],
+            [MIDIMessageTypes.controllerChange | ch, controller, value],
             offset,
-            force,
             eventOptions
         );
     }
 
     // noinspection JSUnusedGlobalSymbols
     /**
-     * Resets all controllers (for every channel)
+     * Fully resets the synthesizer.
      */
-    public resetControllers() {
+    public reset() {
         this.post({
             channelNumber: ALL_CHANNELS_OR_DIFFERENT_ACTION,
             type: "ccReset",
             data: null
-        });
-    }
-
-    /**
-     * Causes the given midi channel to ignore controller messages for the given controller number.
-     * @param channel Usually 0-15: the channel to lock.
-     * @param controllerNumber 0-127 MIDI CC number.
-     * @param isLocked True if locked, false if unlocked.
-     * @remarks
-     *  Controller number -1 locks the preset.
-     */
-    public lockController(
-        channel: number,
-        controllerNumber: MIDIController | -1,
-        isLocked: boolean
-    ) {
-        this.post({
-            channelNumber: channel,
-            type: "lockController",
-            data: {
-                controllerNumber,
-                isLocked
-            }
         });
     }
 
@@ -585,7 +541,7 @@ export abstract class BasicSynthesizer {
         const offset = channel - ch;
         pressure %= 128;
         this.sendMessage(
-            [midiMessageTypes.channelPressure | ch, pressure],
+            [MIDIMessageTypes.channelPressure | ch, pressure],
             offset,
             eventOptions
         );
@@ -609,7 +565,7 @@ export abstract class BasicSynthesizer {
         midiNote %= 128;
         pressure %= 128;
         this.sendMessage(
-            [midiMessageTypes.polyPressure | ch, midiNote, pressure],
+            [MIDIMessageTypes.polyPressure | ch, midiNote, pressure],
             offset,
             eventOptions
         );
@@ -629,7 +585,7 @@ export abstract class BasicSynthesizer {
         const ch = channel % 16;
         const offset = channel - ch;
         this.sendMessage(
-            [midiMessageTypes.pitchWheel | ch, value & 0x7f, value >> 7],
+            [MIDIMessageTypes.pitchWheel | ch, value & 0x7f, value >> 7],
             offset,
             eventOptions
         );
@@ -640,81 +596,68 @@ export abstract class BasicSynthesizer {
      * Sets the channel's pitch wheel range, in semitones.
      * @param channel Usually 0-15: the channel to change.
      * @param range The bend range in semitones.
+     * @param eventOptions Additional options for this command.
      */
-    public pitchWheelRange(channel: number, range: number) {
+    public pitchWheelRange(
+        channel: number,
+        range: number,
+        eventOptions: SynthMethodOptions = DEFAULT_SYNTH_METHOD_OPTIONS
+    ) {
         // Set range
         this.controllerChange(
             channel,
-            midiControllers.registeredParameterMSB,
-            0
+            MIDIControllers.registeredParameterMSB,
+            0,
+            eventOptions
         );
         this.controllerChange(
             channel,
-            midiControllers.registeredParameterLSB,
-            0
+            MIDIControllers.registeredParameterLSB,
+            0,
+            eventOptions
         );
-        this.controllerChange(channel, midiControllers.dataEntryMSB, range);
+        this.controllerChange(channel, MIDIControllers.dataEntryMSB, range);
 
         // Reset rpn
         this.controllerChange(
             channel,
-            midiControllers.registeredParameterMSB,
-            127
+            MIDIControllers.registeredParameterMSB,
+            127,
+            eventOptions
         );
         this.controllerChange(
             channel,
-            midiControllers.registeredParameterLSB,
-            127
+            MIDIControllers.registeredParameterLSB,
+            127,
+            eventOptions
         );
-        this.controllerChange(channel, midiControllers.dataEntryMSB, 0);
+        this.controllerChange(
+            channel,
+            MIDIControllers.dataEntryMSB,
+            0,
+            eventOptions
+        );
     }
 
     /**
      * Changes the program for a given channel
      * @param channel Usually 0-15: the channel to change.
      * @param programNumber 0-127 the MIDI patch number.
-     * defaults to false
+     * @param eventOptions Additional options for this command.
      */
-    public programChange(channel: number, programNumber: number) {
+    public programChange(
+        channel: number,
+        programNumber: number,
+        eventOptions: SynthMethodOptions = DEFAULT_SYNTH_METHOD_OPTIONS
+    ) {
         const ch = channel % 16;
         const offset = channel - ch;
         programNumber %= 128;
         this.sendMessage(
-            [midiMessageTypes.programChange | ch, programNumber],
-            offset
+            [MIDIMessageTypes.programChange | ch, programNumber],
+            offset,
+            eventOptions
         );
-    }
-
-    // noinspection JSUnusedGlobalSymbols
-    /**
-     * Transposes the channel by given number of semitones.
-     * @param channel The channel number.
-     * @param semitones The transposition of the channel, it can be a float.
-     * @param force Defaults to false, if true transposes the channel even if it's a drum channel.
-     */
-    public transposeChannel(channel: number, semitones: number, force = false) {
-        this.post({
-            channelNumber: channel,
-            type: "transposeChannel",
-            data: {
-                semitones,
-                force
-            }
-        });
-    }
-
-    // noinspection JSUnusedGlobalSymbols
-    /**
-     * Mutes or unmutes the given channel.
-     * @param channel Usually 0-15: the channel to mute.
-     * @param isMuted Indicates if the channel is muted.
-     */
-    public muteChannel(channel: number, isMuted: boolean) {
-        this.post({
-            channelNumber: channel,
-            type: "muteChannel",
-            data: isMuted
-        });
     }
 
     /**
@@ -729,9 +672,8 @@ export abstract class BasicSynthesizer {
         eventOptions: SynthMethodOptions = DEFAULT_SYNTH_METHOD_OPTIONS
     ) {
         this._sendInternal(
-            [midiMessageTypes.systemExclusive, ...Array.from(messageData)],
+            [MIDIMessageTypes.systemExclusive, ...Array.from(messageData)],
             channelOffset,
-            false,
             eventOptions
         );
     }
@@ -766,7 +708,7 @@ export abstract class BasicSynthesizer {
             } else {
                 const midiNote = Math.floor(tuning.targetPitch);
                 const fraction = Math.floor(
-                    (tuning.targetPitch - midiNote) / 0.000061
+                    (tuning.targetPitch - midiNote) / 0.000_061
                 );
                 systemExclusive.push(
                     midiNote, // Frequency data byte 1
@@ -781,26 +723,15 @@ export abstract class BasicSynthesizer {
 
     // noinspection JSUnusedGlobalSymbols
     /**
-     * Toggles drums on a given channel.
-     * @param channel The channel number.
-     * @param isDrum If the channel should be drums.
-     */
-    public setDrums(channel: number, isDrum: boolean) {
-        this.post({
-            channelNumber: channel,
-            type: "setDrums",
-            data: isDrum
-        });
-    }
-
-    // noinspection JSUnusedGlobalSymbols
-    /**
      * Yes please!
      */
     public reverbateEverythingBecauseWhyNot(): "That's the spirit!" {
-        for (let i = 0; i < this.channelsAmount; i++) {
-            this.controllerChange(i, midiControllers.reverbDepth, 127);
-            this.lockController(i, midiControllers.reverbDepth, true);
+        for (let i = 0; i < this.midiChannels.length; i++) {
+            this.controllerChange(i, MIDIControllers.reverbDepth, 127);
+            this.midiChannels[i].lockController(
+                MIDIControllers.reverbDepth,
+                true
+            );
         }
         return "That's the spirit!";
     }
@@ -809,6 +740,7 @@ export abstract class BasicSynthesizer {
      * INTERNAL USE ONLY!
      * @param type INTERNAL USE ONLY!
      * @param resolve INTERNAL USE ONLY!
+     * @internal
      */
     public awaitWorkerResponse<K extends keyof SynthesizerReturn>(
         type: K,
@@ -818,6 +750,23 @@ export abstract class BasicSynthesizer {
         this.resolveMap.set(type, resolve);
     }
 
+    /**
+     * INTERNAL USE ONLY!
+     * @param callback the sequencer callback
+     * @internal
+     */
+    public assignNewSequencer(
+        callback: (m: SequencerReturnMessage) => unknown
+    ) {
+        this.post({
+            channelNumber: -1,
+            type: "requestNewSequencer",
+            data: null
+        });
+        this.sequencers.push(callback);
+        return this.sequencers.length - 1;
+    }
+
     protected assignProgressTracker<K extends keyof SynthesizerProgress>(
         type: K,
         progressFunction: (args: SynthesizerProgress[K]) => unknown
@@ -825,7 +774,6 @@ export abstract class BasicSynthesizer {
         if (this.renderingProgressTracker.get(type)) {
             throw new Error("Something is already being rendered!");
         }
-        // @ts-expect-error I can't use generics with map
         this.renderingProgressTracker.set(type, progressFunction);
     }
 
@@ -838,7 +786,6 @@ export abstract class BasicSynthesizer {
     protected _sendInternal(
         message: Iterable<number>,
         channelOffset: number,
-        force = false,
         eventOptions: Partial<SynthMethodOptions>
     ) {
         const options = fillWithDefaults(
@@ -851,10 +798,8 @@ export abstract class BasicSynthesizer {
             data: {
                 messageData: new Uint8Array(message),
                 channelOffset,
-                force,
                 options
             }
-            //[new Uint8Array(message), offset, force, opts]
         });
     }
 
@@ -863,43 +808,47 @@ export abstract class BasicSynthesizer {
      */
     protected handleMessage(m: BasicSynthesizerReturnMessage) {
         switch (m.type) {
-            case "eventCall":
+            case "eventCall": {
                 this.eventHandler.callEventInternal(m.data.type, m.data.data);
                 break;
+            }
 
-            case "sequencerReturn":
-                this.sequencerCallbackFunction?.(m.data);
+            case "sequencerReturn": {
+                this.sequencers[m.data.id]?.(m.data);
                 break;
+            }
 
-            case "isFullyInitialized":
+            case "voiceCountChange": {
+                for (let i = 0; i < m.data.length; i++) {
+                    this.midiChannels[i].voiceCount = m.data[i];
+                    this._voiceCount = m.data.reduce((s, v) => s + v, 0);
+                }
+                break;
+            }
+
+            case "isFullyInitialized": {
                 this.workletResponds(m.data.type, m.data.data);
                 break;
+            }
 
-            case "soundBankError":
-                util.SpessaSynthWarn(m.data as unknown as string);
+            case "soundBankError": {
+                SpessaLog.warn(m.data);
                 this.eventHandler.callEventInternal("soundBankError", m.data);
                 break;
+            }
 
-            case "renderingProgress":
-                this.renderingProgressTracker.get(m.data.type)?.(
-                    // @ts-expect-error I can't use generics with map
-                    m.data.data
-                );
+            case "renderingProgress": {
+                this.renderingProgressTracker.get(m.data.type)?.(m.data.data);
+            }
         }
     }
 
     protected addNewChannelInternal(post: boolean) {
-        this.channelProperties.push({
-            voicesAmount: 0,
-            pitchWheel: 0,
-            pitchWheelRange: 0,
-            isMuted: false,
-            isDrum: this.channelsAmount % 16 === DEFAULT_PERCUSSION,
-            transposition: 0
-        });
-        if (!post) {
-            return;
-        }
+        this.midiChannels.push(
+            new LibMIDIChannel(this.midiChannels.length, this)
+        );
+        if (!post) return;
+
         this.post({
             channelNumber: 0,
             type: "addNewChannel",
@@ -913,5 +862,16 @@ export abstract class BasicSynthesizer {
     ) {
         this.resolveMap.get(type)?.(data);
         this.resolveMap.delete(type);
+    }
+
+    private registerInternalEvent<T extends keyof SynthesizerEventData>(
+        event: T,
+        callback: ProcessorEventCallback<T>
+    ) {
+        this.eventHandler.addEvent(
+            event,
+            SPESSASYNTH_LIB_HANDLER(event),
+            callback
+        );
     }
 }

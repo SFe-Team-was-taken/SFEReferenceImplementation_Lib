@@ -1,5 +1,5 @@
-import { SpessaSynthCoreUtils as util } from "spessasynth_core";
-import { consoleColors } from "../utils/other.js";
+import { SpessaLog } from "spessasynth_core";
+import { ConsoleColors } from "../utils/other.js";
 import type { Sequencer } from "../sequencer/sequencer";
 import type { BasicSynthesizer } from "../synthesizer/basic/basic_synthesizer.ts";
 
@@ -53,10 +53,11 @@ class LibMIDIInput extends LibMIDIPort {
 
     public constructor(input: MIDIInput) {
         super(input);
-        input.onmidimessage = (e) =>
-            this.connectedSynths.forEach((s) => {
+        input.onmidimessage = (e) => {
+            for (const s of this.connectedSynths) {
                 if (e.data) s.sendMessage(e.data);
-            });
+            }
+        };
     }
 
     // noinspection JSUnusedGlobalSymbols
@@ -120,12 +121,12 @@ export class MIDIDeviceHandler {
     public readonly outputs = new Map<string, LibMIDIOutput>();
 
     private constructor(access: MIDIAccess) {
-        access.inputs.forEach((value, key) => {
+        for (const [key, value] of access.inputs.entries()) {
             this.inputs.set(key, new LibMIDIInput(value));
-        });
-        access.outputs.forEach((value, key) => {
+        }
+        for (const [key, value] of access.outputs.entries()) {
             this.outputs.set(key, new LibMIDIOutput(value));
-        });
+        }
     }
 
     /**
@@ -141,19 +142,19 @@ export class MIDIDeviceHandler {
                     sysex: true,
                     software: true
                 });
-                util.SpessaSynthInfo(
+                SpessaLog.info(
                     "%cMIDI handler created!",
-                    consoleColors.recognized
+                    ConsoleColors.recognized
                 );
                 return new MIDIDeviceHandler(response);
-            } catch (e) {
-                util.SpessaSynthWarn(`Could not get MIDI Devices:`, e);
-                throw e;
+            } catch (error) {
+                SpessaLog.warn(`Could not get MIDI Devices:`, error);
+                throw error;
             }
         } else {
-            util.SpessaSynthWarn(
+            SpessaLog.warn(
                 "Web MIDI API is not supported.",
-                consoleColors.unrecognized
+                ConsoleColors.unrecognized
             );
             throw new Error("Web MIDI API is not supported.");
         }

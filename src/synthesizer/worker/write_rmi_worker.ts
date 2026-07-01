@@ -7,7 +7,8 @@ export async function writeRMIDIWorker(
     this: WorkerSynthesizerCore,
     opts: WorkerRMIDIWriteOptions
 ) {
-    if (!this.sequencer.midiData) {
+    const sq = this.sequencers[opts.sequencerID];
+    if (!sq.midiData) {
         throw new Error("No MIDI is loaded!");
     }
     let sf: BasicSoundBank;
@@ -17,12 +18,13 @@ export async function writeRMIDIWorker(
         sfBin = bin.binary;
         sf = bin.bank;
     } else {
-        const bin = await writeDLSWorker.call(this, opts);
+        const bin = writeDLSWorker.call(this, opts);
         sfBin = bin.binary;
         sf = bin.bank;
     }
 
-    const mid = BasicMIDI.copyFrom(this.sequencer.midiData);
+    const mid = BasicMIDI.copyFrom(sq.midiData);
+    if (opts.applySnapshot) mid.applySnapshot(this.synthesizer.getSnapshot());
     return mid.writeRMIDI(sfBin, {
         soundBank: sf,
         ...opts

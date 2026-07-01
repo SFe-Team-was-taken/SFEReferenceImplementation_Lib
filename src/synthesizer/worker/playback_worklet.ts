@@ -8,7 +8,7 @@ const BLOCK_SIZE = 128;
 const MAX_QUEUED = ${maxQueuedChunks};
 
 /**
- * An AudioWorkletProcessor that plays back 18 separate streams of stereo audio: reverb, and chorus and 16 dry channels.
+ * An AudioWorkletProcessor that plays back 17 separate streams of stereo audio: effects and 16 dry channels.
  */
 class PlaybackProcessor extends AudioWorkletProcessor
 {
@@ -75,7 +75,7 @@ class PlaybackProcessor extends AudioWorkletProcessor
         }
         let offset = 0;
         // decode the data nicely
-        for (let i = 0; i < 18; i++)
+        for (let i = 0; i < 17; i++)
         {
             outputs[i][0].set(data.subarray(offset, offset + BLOCK_SIZE));
             offset += BLOCK_SIZE;

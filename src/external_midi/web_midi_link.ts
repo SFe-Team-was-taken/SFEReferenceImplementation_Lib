@@ -1,5 +1,5 @@
-import { consoleColors } from "../utils/other.js";
-import { SpessaSynthCoreUtils } from "spessasynth_core";
+import { ConsoleColors } from "../utils/other.js";
+import { SpessaLog } from "spessasynth_core";
 import type { BasicSynthesizer } from "../synthesizer/basic/basic_synthesizer.ts";
 
 /**
@@ -25,14 +25,14 @@ export class WebMIDILinkHandler {
 
             data.shift(); // Remove MIDI
 
-            const midiData = data.map((byte) => parseInt(byte, 16));
+            const midiData = data.map((byte) => Number.parseInt(byte, 16));
 
             synth.sendMessage(midiData);
         });
 
-        SpessaSynthCoreUtils.SpessaSynthInfo(
+        SpessaLog.info(
             "%cWeb MIDI Link handler created!",
-            consoleColors.recognized
+            ConsoleColors.recognized
         );
     }
 }

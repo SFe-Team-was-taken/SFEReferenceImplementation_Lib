@@ -1,5 +1,9 @@
 # 4.0 Migration guide
 
+!!! Danger
+
+    This guide is outdated for versions `4.3.0` and above.
+
 SpessaSynth 4.0 (The TypeScript Update) updates its libraries to ship with TypeScript definitions.
 
 It also includes a few breaking changes which were made to make the API more consistent and logical.
@@ -8,7 +12,7 @@ This page documents all the breaking changes in spessasynth_lib.
 
 !!! Tip
 
-    Please report any innacurate or missing changes.
+    Please report any inaccurate or missing changes.
 
 ## Breaking changes
 
@@ -131,7 +135,6 @@ Now defaults to false.
 
 This is the behavior of `SpessaSynthProcessor`.
 
-
 ### previousSong, nextSong
 
 Removed, replaced with setting the `songIndex` property.
@@ -153,5 +156,5 @@ Now takes an `options` object instead of optional arguments.
 Initialization is now done via `MIDIDeviceHandler.createMIDIDeviceHandler()` directly.
 
 The connect methods have been removed,
- as the `inputs` and `outputs` have been replaced with
-  `LibMIDIInput` and `LibMIDIOutput` respectively that have their methods to connecting to a given sequencer/synthesizer.
+as the `inputs` and `outputs` have been replaced with
+`LibMIDIInput` and `LibMIDIOutput` respectively that have their methods to connecting to a given sequencer/synthesizer.
