@@ -1,6 +1,6 @@
 {
     "name": "spessasynth_lib",
-    "version": "4.3.7",
+    "version": "4.3.11",
     "description": "MIDI and SoundFont2/DLS library for the browsers with no compromises",
     "type": "module",
     "main": "dist/index.js",
@@ -12,7 +12,7 @@
         "build:npm": "tsx build_scripts/build_npm.ts",
         "build:pages": "tsx build_scripts/build_pages.ts",
         "format": "prettier . --write",
-        "test:types": "eslint --cache && tsc -b",
+        "test:types": "eslint && tsc -b",
         "debug": "tsx build_scripts/debug_enable.ts",
         "release": "tsx build_scripts/debug_disable.ts",
         "prepack": "npm run build:npm",
@@ -86,6 +86,6 @@
         "esbuild@0.28.0": true
     },
     "dependencies": {
-        "spessasynth_core": "file:../spessasynth_core/spessasynth_core-4.3.10.tgz"
+        "spessasynth_core": "latest"
     }
 }
